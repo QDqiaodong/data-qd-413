@@ -11,15 +11,22 @@ Besides :class:`Table`, this module provides:
 * :func:`open_view` -- a cross-process read view pinned to one committed
   version, safe to pause and resume while later batches commit;
 * :func:`checkpoint` -- materialise the latest committed version back onto
-  the table path as an ordinary DBF.
+  the table path as an ordinary DBF;
+* :func:`pack_columns` -- split a healthy table into a portable, per-column
+  delivery package with a self-describing, integrity-checked manifest;
+* :func:`project_columns` -- accept a subset of package members and rebuild
+  an ordinary DBF from the selected columns, independent of the others.
 
 All readers used by the new entry points tolerate streams whose ``read(n)``
 returns fewer than ``n`` bytes; an empty bytes object marks EOF.
 """
 import contextlib
+import hashlib
 import json
 import os
 import re
+import shutil
+import stat
 import struct
 import tempfile
 import time
@@ -1124,3 +1131,575 @@ def checkpoint(path):
             os.unlink(tmp)
         raise
     return head_version
+
+
+# ---------------------------------------------------------------------------
+# Column-wise delivery packages
+# ---------------------------------------------------------------------------
+#
+# A package is a single directory that can be moved off the source machine:
+#
+#   manifest.json     layout, physical row count, trailer form and, for every
+#                     member, its file name, byte length and sha256 digest
+#   <FIELD>.bin       one member per source column; the raw cell bytes of
+#                     every physical row in order (count * width bytes)
+#   @deleted.bin      one byte per physical row: b' ' or b'*'
+#
+# Members are streamed in bounded waves with bounded row blocks, so neither
+# entry point ever holds a full table in memory or opens more than a handful
+# of file descriptors at once.  Every member's length and sha256 digest are
+# recorded in the manifest, which lets a receiver independently accept the
+# subset it needs and rebuild an ordinary DBF without the other columns.
+
+_PACKAGE_VERSION = 1
+_DELETED_NAME = '@deleted'
+_DELETED_FILE = '@deleted.bin'
+_MANIFEST_FILE = 'manifest.json'
+# At most this many member files are open at the same time; together with the
+# one staging directory handle the descriptor peak stays near 10, far below
+# the 24-descriptor soft limit even for 64-column tables.
+_PACK_WAVE = 8
+# Row blocks target about one mebibyte of buffered record bytes; the strict
+# upper bound stays under two mebibytes, well inside the 4 MiB heap budget.
+_BLOCK_TARGET = 1 << 20
+_BLOCK_MAX = 2 << 20
+_CHUNK = 1 << 16
+
+
+def _block_rows(record_size):
+    rows = max(1, _BLOCK_TARGET // max(1, record_size))
+    if rows * record_size > _BLOCK_MAX:
+        rows = max(1, _BLOCK_MAX // record_size)
+    return rows
+
+
+def _safe_member_name(name):
+    """Reject names that could escape the package directory."""
+    if not isinstance(name, str) or not name or name in ('.', '..'):
+        return False
+    if '/' in name or '\\' in name or '\0' in name or name.startswith('@'):
+        return False
+    return name not in (_MANIFEST_FILE,)
+
+
+def _sha256_file(path, size):
+    digest = hashlib.sha256()
+    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size != size:
+            raise DbfError('package member has wrong length or type')
+        remaining = size
+        while remaining:
+            chunk = os.read(fd, min(_CHUNK, remaining))
+            if not chunk:
+                raise DbfError('package member is truncated')
+            digest.update(chunk)
+            remaining -= len(chunk)
+    finally:
+        os.close(fd)
+    return digest.hexdigest()
+
+
+def pack_columns(source, package_dir):
+    """Split a healthy DBF stream into an independently usable package.
+
+    The source is a caller-managed binary stream whose ``read(n)`` may short
+    read; it is consumed once, without seeking or re-reading.  Every header,
+    field, cell and deletion marker is validated and the trailer must be
+    immediate EOF or a single ``0x1A``.  On success ``package_dir`` is created
+    atomically (it must not exist beforehand) and a mapping from case
+    sensitive field names (plus ``@deleted`` and ``@manifest``) to package
+    file names is returned.  Any failure raises :class:`DbfError` and leaves
+    no package directory behind.
+    """
+    package_path = os.path.abspath(os.fspath(package_dir))
+    parent = os.path.dirname(package_path)
+    try:
+        if os.path.exists(package_path) or os.path.islink(package_path):
+            raise DbfError('package directory already exists')
+        staging = tempfile.mkdtemp(prefix='.dbf-pack-', dir=parent or None)
+    except DbfError:
+        raise
+    except OSError as error:
+        raise DbfError('cannot prepare package directory') from error
+
+    try:
+        count, record_size, fields, header, descriptors = load_header(source)
+        member_files = [_field_file_name(field.name) for field in fields]
+        for name in member_files:
+            if not _safe_member_name(name[:-4]):
+                raise DbfError('invalid member name')
+
+        hashers = {name: hashlib.sha256()
+                   for name in member_files + [_DELETED_FILE]}
+        # Create every member up front so even an empty table ships the full
+        # member set referenced by the manifest (zero-length payloads).
+        for name in member_files + [_DELETED_FILE]:
+            with open(os.path.join(staging, name), 'wb'):
+                pass
+
+        # (member file name, cell offset inside the raw record, width); the
+        # marker occupies offset 0 in its own one-byte member.
+        layout = []
+        cell_offset = 1
+        for field, name in zip(fields, member_files):
+            layout.append((name, cell_offset, field.width))
+            cell_offset += field.width
+        layout.append((_DELETED_FILE, 0, 1))
+
+        block_rows = _block_rows(record_size)
+        seen = 0
+        while seen < count:
+            take = min(block_rows, count - seen)
+            block = [read_exact(source, record_size) for _ in range(take)]
+            for raw in block:
+                if raw[:1] not in (b' ', b'*'):
+                    raise DbfError('invalid deletion marker')
+                offset = 1
+                for field in fields:
+                    field.value(raw[offset:offset + field.width])
+                    offset += field.width
+            for start in range(0, len(layout), _PACK_WAVE):
+                wave = layout[start:start + _PACK_WAVE]
+                handles = []
+                try:
+                    for name, _offset, _width in wave:
+                        handles.append(open(os.path.join(staging, name), 'ab'))
+                    for handle, (name, cell_start, width) in zip(
+                            handles, wave):
+                        if name == _DELETED_FILE:
+                            payload = b''.join(raw[:1] for raw in block)
+                        else:
+                            payload = b''.join(
+                                raw[cell_start:cell_start + width]
+                                for raw in block)
+                        handle.write(payload)
+                        hashers[name].update(payload)
+                finally:
+                    for handle in handles:
+                        handle.close()
+            seen += take
+
+        trailer = _read_trailer_form(source)
+
+        manifest_members = []
+        for field, name in zip(fields, member_files):
+            manifest_members.append({
+                'role': 'field',
+                'name': field.name,
+                'file': name,
+                'width': field.width,
+                'decimals': field.decimals,
+                'kind': field.kind,
+                'length': field.width * count,
+                'sha256': hashers[name].hexdigest(),
+            })
+        manifest_members.append({
+            'role': 'deleted',
+            'name': _DELETED_NAME,
+            'file': _DELETED_FILE,
+            'length': count,
+            'sha256': hashers[_DELETED_FILE].hexdigest(),
+        })
+        manifest = {
+            'format': 'dbf-column-package',
+            'version': _PACKAGE_VERSION,
+            'record_count': count,
+            'record_size': record_size,
+            'trailer': '0x1a' if trailer else 'eof',
+            'header_hex': header.hex(),
+            'descriptors_hex': descriptors.hex(),
+            'fields': [
+                {'name': f.name, 'kind': f.kind, 'width': f.width,
+                 'decimals': f.decimals}
+                for f in fields
+            ],
+            'members': manifest_members,
+        }
+        manifest_path = os.path.join(staging, _MANIFEST_FILE)
+        fd = os.open(manifest_path,
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        try:
+            os.write(fd, json.dumps(manifest, sort_keys=True).encode('ascii'))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        dir_fd = os.open(staging, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+        os.rename(staging, package_path)
+        staging = None
+        dir_fd = os.open(parent or '.', os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+        result = {field.name: name
+                  for field, name in zip(fields, member_files)}
+        result[_DELETED_NAME] = _DELETED_FILE
+        result['@manifest'] = _MANIFEST_FILE
+        return result
+    except DbfError:
+        raise
+    except (OSError, ValueError) as error:
+        raise DbfError('invalid DBF package source') from error
+    finally:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def _read_trailer_form(source):
+    """Return True when the trailer is one 0x1A byte, False at plain EOF."""
+    first = source.read(1)
+    if first == b'':
+        return False
+    if first != b'\x1a':
+        raise DbfError('unexpected bytes after table')
+    if source.read(1):
+        raise DbfError('unexpected bytes after table')
+    return True
+
+
+def _field_file_name(name):
+    return name + '.bin'
+
+
+class _Manifest:
+    pass
+
+
+def _load_manifest(package_path):
+    path = os.path.join(package_path, _MANIFEST_FILE)
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise DbfError('invalid package manifest')
+            raw = b''
+            while True:
+                chunk = os.read(fd, _CHUNK)
+                if not chunk:
+                    break
+                raw += chunk
+        finally:
+            os.close(fd)
+        data = json.loads(raw.decode('ascii'))
+    except DbfError:
+        raise
+    except (OSError, UnicodeError, ValueError) as error:
+        raise DbfError('invalid package manifest') from error
+
+    if not isinstance(data, dict):
+        raise DbfError('invalid package manifest')
+    allowed = {'format', 'version', 'record_count', 'record_size',
+               'trailer', 'header_hex', 'descriptors_hex', 'fields',
+               'members'}
+    if set(data) != allowed:
+        raise DbfError('invalid package manifest')
+    if data.get('format') != 'dbf-column-package' \
+            or data.get('version') != _PACKAGE_VERSION:
+        raise DbfError('unsupported package format')
+    count = data.get('record_count')
+    record_size = data.get('record_size')
+    if not isinstance(count, int) or isinstance(count, bool) \
+            or not 0 <= count <= 100000:
+        raise DbfError('invalid package manifest')
+    if not isinstance(record_size, int) or isinstance(record_size, bool) \
+            or record_size <= 0:
+        raise DbfError('invalid package manifest')
+    if data.get('trailer') not in ('eof', '0x1a'):
+        raise DbfError('invalid package manifest')
+    try:
+        header = bytes.fromhex(data['header_hex'])
+        descriptors = bytes.fromhex(data['descriptors_hex'])
+    except (TypeError, ValueError):
+        raise DbfError('invalid package manifest')
+    if len(header) != 32 or len(descriptors) % 32 or not descriptors:
+        raise DbfError('invalid package manifest')
+
+    fields_meta = data.get('fields')
+    members_meta = data.get('members')
+    if not isinstance(fields_meta, list) or not isinstance(members_meta, list):
+        raise DbfError('invalid package manifest')
+    if not 1 <= len(fields_meta) <= 64:
+        raise DbfError('invalid package manifest')
+    if len(descriptors) // 32 != len(fields_meta):
+        raise DbfError('invalid package manifest')
+    if len(members_meta) != len(fields_meta) + 1:
+        raise DbfError('invalid package manifest')
+
+    fields = []
+    member_by_name = {}
+    field_entries = members_meta[:-1]
+    deleted_entry = members_meta[-1]
+    expected_member_keys = {'role', 'name', 'file', 'width', 'decimals',
+                            'kind', 'length', 'sha256'}
+    for meta, entry in zip(fields_meta, field_entries):
+        if not isinstance(meta, dict) or not isinstance(entry, dict):
+            raise DbfError('invalid package manifest')
+        if set(meta) != {'name', 'kind', 'width', 'decimals'}:
+            raise DbfError('invalid package manifest')
+        if set(entry) != expected_member_keys:
+            raise DbfError('invalid package manifest')
+        name = meta['name']
+        if not isinstance(name, str) or not re.fullmatch(
+                r'[A-Za-z_][A-Za-z0-9_]{0,10}', name):
+            raise DbfError('invalid field name in manifest')
+        if (entry['role'] != 'field' or entry['name'] != name
+                or entry['kind'] != meta['kind']
+                or entry['width'] != meta['width']
+                or entry['decimals'] != meta['decimals']):
+            raise DbfError('invalid package manifest')
+        kind, width, decimals = meta['kind'], meta['width'], meta['decimals']
+        if (not isinstance(kind, str) or not isinstance(width, int)
+                or isinstance(width, bool) or not isinstance(decimals, int)
+                or isinstance(decimals, bool)):
+            raise DbfError('invalid package manifest')
+        if (kind not in ('C', 'N', 'L') or not width
+                or (kind == 'L' and width != 1)
+                or (kind != 'N' and decimals) or decimals >= width):
+            raise DbfError('invalid package manifest')
+        file_name = entry['file']
+        if (not file_name.endswith('.bin') or file_name == _DELETED_FILE
+                or not _safe_member_name(file_name[:-4])):
+            raise DbfError('invalid package manifest')
+        length, digest = entry['length'], entry['sha256']
+        if (not isinstance(length, int) or isinstance(length, bool)
+                or length != width * count
+                or not isinstance(digest, str)
+                or not re.fullmatch(r'[0-9a-f]{64}', digest)):
+            raise DbfError('invalid package manifest')
+        fields.append(Field(name, kind, width, decimals))
+        member_by_name[name] = entry
+
+    if set(deleted_entry) != {'role', 'name', 'file', 'length', 'sha256'}:
+        raise DbfError('invalid package manifest')
+    if (deleted_entry.get('role') != 'deleted'
+            or deleted_entry.get('name') != _DELETED_NAME
+            or deleted_entry.get('file') != _DELETED_FILE):
+        raise DbfError('invalid package manifest')
+    if (not isinstance(deleted_entry.get('length'), int)
+            or isinstance(deleted_entry['length'], bool)
+            or deleted_entry['length'] != count
+            or not isinstance(deleted_entry.get('sha256'), str)
+            or not re.fullmatch(r'[0-9a-f]{64}',
+                                deleted_entry['sha256'])):
+        raise DbfError('invalid package manifest')
+    if len({f.name.upper() for f in fields}) != len(fields):
+        raise DbfError('invalid package manifest')
+    if 1 + sum(f.width for f in fields) != record_size:
+        raise DbfError('invalid package manifest')
+
+    # Cross-check the verbatim header against the described layout so a
+    # tampered header can never reach the rebuilt DBF.
+    head_count, head_size, head_record = struct.unpack_from('<IHH', header, 4)
+    if (header[0] != 3 or head_count != count
+            or head_record != record_size
+            or head_size != 32 + len(descriptors) + 1):
+        raise DbfError('invalid package manifest')
+    for index, field in enumerate(fields):
+        raw = descriptors[index * 32:(index + 1) * 32]
+        desc_name = raw[:11].split(b'\0', 1)[0].decode('ascii')
+        if (desc_name != field.name or chr(raw[11]) != field.kind
+                or raw[16] != field.width or raw[17] != field.decimals):
+            raise DbfError('invalid package manifest')
+
+    manifest = _Manifest()
+    manifest.count = count
+    manifest.record_size = record_size
+    manifest.trailer = b'\x1a' if data['trailer'] == '0x1a' else b''
+    manifest.header = header
+    manifest.descriptors = descriptors
+    manifest.fields = fields
+    manifest.member_by_name = member_by_name
+    manifest.deleted_entry = deleted_entry
+    return manifest
+
+
+def _verify_member(package_path, entry):
+    path = os.path.join(package_path, entry['file'])
+    try:
+        digest = _sha256_file(path, entry['length'])
+    except OSError as error:
+        raise DbfError('required package member is missing or unreadable') \
+            from error
+    if digest != entry['sha256']:
+        raise DbfError('package member content changed')
+
+
+def project_columns(package_dir, fields, target):
+    """Rebuild an ordinary DBF from selected package columns.
+
+    ``fields`` are 1-64 distinct original field names, case sensitive and
+    honoured in the given order.  Only the manifest, the deletion-flag member
+    and the selected column members are opened; unselected columns may be
+    missing or damaged.  Every required member is accepted only when its
+    length and sha256 digest match the manifest, so a same-length replacement
+    is still refused.  The rebuilt table preserves physical row order,
+    deletion state, raw cell bytes and the source trailer form, and is
+    published outside the package directory atomically; on failure an
+    existing target's bytes are left untouched.
+    """
+    if isinstance(fields, (str, bytes)) or not isinstance(fields, (list, tuple)):
+        raise DbfError('fields must be a sequence of field names')
+    if not 1 <= len(fields) <= 64 or len(set(fields)) != len(fields):
+        raise DbfError('expected 1 to 64 distinct field names')
+    if not all(isinstance(name, str) for name in fields):
+        raise DbfError('field names must be strings')
+
+    package_path = os.path.abspath(os.fspath(package_dir))
+    target_path = os.path.abspath(os.fspath(target))
+    if os.path.commonpath((package_path, target_path)) == package_path:
+        raise DbfError('target must be outside the package directory')
+    target_dir = os.path.dirname(target_path) or os.curdir
+
+    manifest = _load_manifest(package_path)
+    available = {field.name: field for field in manifest.fields}
+    selected = []
+    for name in fields:
+        if name not in available:
+            raise DbfError('unknown field name')
+        selected.append(available[name])
+
+    # All acceptance checks happen before any target byte is touched.
+    required_entries = [manifest.member_by_name[name] for name in fields]
+    for entry in required_entries:
+        _verify_member(package_path, entry)
+    _verify_member(package_path, manifest.deleted_entry)
+
+    output_fd, output_tmp = tempfile.mkstemp(
+        prefix='.dbf-project-', suffix='.tmp', dir=target_dir)
+    output = None
+    try:
+        try:
+            os.fchmod(output_fd, 0o644)
+            output = os.fdopen(output_fd, 'wb')
+            output_fd = None
+            # The projected table has its own layout (selected fields in the
+            # requested order), so rebuild the 32-byte file header while
+            # keeping the source version byte and the verbatim descriptors.
+            new_size = 32 + 32 * len(selected) + 1
+            new_record_size = 1 + sum(field.width for field in selected)
+            new_header = bytearray(manifest.header)
+            struct.pack_into('<HH', new_header, 8, new_size, new_record_size)
+            struct.pack_into('<I', new_header, 4, manifest.count)
+            output.write(bytes(new_header))
+            descriptor_by_name = {
+                field.name: manifest.descriptors[i * 32:(i + 1) * 32]
+                for i, field in enumerate(manifest.fields)}
+            for field in selected:
+                output.write(descriptor_by_name[field.name])
+            output.write(b'\r')
+
+            count = manifest.count
+            selected_widths = [field.width for field in selected]
+            projected_record_size = 1 + sum(selected_widths)
+            member_paths = [
+                os.path.join(package_path, manifest.member_by_name[
+                    field.name]['file']) for field in selected]
+            deleted_path = os.path.join(package_path, _DELETED_FILE)
+            nofollow = getattr(os, 'O_NOFOLLOW', 0)
+            # Size the block on the projected record so the per-block column
+            # buffer stays bounded even when nearly all 64 columns are picked.
+            block_rows = _block_rows(projected_record_size)
+            produced = 0
+            while produced < count:
+                take = min(block_rows, count - produced)
+                # Keep only one wave of member descriptors open at a time;
+                # the block buffers at most ~1 MiB of cell bytes regardless
+                # of how many columns the projection selects.
+                columns = [None] * len(selected)
+                for start in range(0, len(member_paths), _PACK_WAVE):
+                    wave_paths = member_paths[start:start + _PACK_WAVE]
+                    wave_widths = selected_widths[start:start + _PACK_WAVE]
+                    handles = []
+                    try:
+                        for wave_index, (path, width) in enumerate(
+                                zip(wave_paths, wave_widths)):
+                            fd = os.open(path, os.O_RDONLY | nofollow)
+                            handles.append(fd)
+                            columns[start + wave_index] = _read_pread(
+                                fd, width * take, produced * width)
+                    finally:
+                        for handle in handles:
+                            os.close(handle)
+                fd = os.open(deleted_path, os.O_RDONLY | nofollow)
+                try:
+                    # The marker member holds one byte per physical row, so
+                    # like every column member its slice starts at the global
+                    # row ordinal times the cell width (here width 1).
+                    markers = _read_pread(fd, take, produced)
+                finally:
+                    os.close(fd)
+                if len(markers) != take or any(
+                        marker not in (32, 42) for marker in markers):
+                    raise DbfError('invalid deletion marker in package')
+                for row in range(take):
+                    record = bytearray(1 + sum(selected_widths))
+                    record[0] = markers[row]
+                    position = 1
+                    for column_index, width in enumerate(selected_widths):
+                        cell = columns[column_index][
+                            row * width:(row + 1) * width]
+                        record[position:position + width] = cell
+                        selected[column_index].value(bytes(cell))
+                        position += width
+                    output.write(bytes(record))
+                produced += take
+
+            output.write(manifest.trailer)
+            output.flush()
+            os.fsync(output.fileno())
+            output.close()
+            output = None
+            os.replace(output_tmp, target_path)
+            output_tmp = None
+            dir_fd = os.open(target_dir, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except DbfError:
+            raise
+        except OSError as error:
+            raise DbfError('failed to write projected DBF') from error
+    finally:
+        # An fd left over from an os.fdopen failure is closed directly; an
+        # open wrapper is closed and the unpublished temp file is removed, so
+        # an existing target's bytes are never touched.
+        if output_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(output_fd)
+        if output is not None:
+            with contextlib.suppress(OSError):
+                output.close()
+        if output_tmp is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(output_tmp)
+
+
+def _read_pread(fd, size, offset):
+    """Read exactly ``size`` bytes at ``offset``, looping over short reads.
+
+    ``os.pread`` may return fewer bytes than requested (notably when the
+    descriptor soft limit is tight); each short read advances the position
+    until the full slice is materialised.  An early zero means the member is
+    shorter than the manifest promised.
+    """
+    parts = []
+    remaining = size
+    position = offset
+    while remaining:
+        chunk = os.pread(fd, min(_CHUNK, remaining), position)
+        if not chunk:
+            raise DbfError('package member is truncated')
+        parts.append(chunk)
+        remaining -= len(chunk)
+        position += len(chunk)
+    return b''.join(parts)

@@ -64,3 +64,20 @@ On entry the view pins the latest committed version; `view.rows()` yields the sa
 ## Archiving: `dbf.checkpoint(path)`
 
 After every view is closed, `checkpoint` materialises the latest committed version onto `path` as a plain DBF (same header, record size and trailer), removes the now-incorporated deltas, and returns the archived version. The original `Table` then reads the latest result directly, and further `edit`/`open_view`/`checkpoint` cycles keep working with monotonically increasing version numbers. A crash inside the two-phase publish window leaves a complete snapshot that the next `edit`, `open_view` or `checkpoint` call finishes reconciling. Because only delta batches are retained between checkpoints, the sidecar directory stays small regardless of table size, and view iteration streams one record at a time.
+
+## Column-wise delivery: `dbf.pack_columns(source, package_dir)` / `dbf.project_columns(package_dir, fields, target)`
+
+The inspection center splits one healthy dBASE III table into a self-contained package so each receiver only takes the columns it needs, yet can independently rebuild an ordinary DBF.
+
+`pack_columns` takes a caller-managed binary stream (non-seekable, non-rereadable; `read(n)` may short read). It reuses the existing header/layout/count/body-budget validation and additionally requires every deletion marker and every cell to be valid; the trailer must be immediate EOF or a single `0x1A`. The package is assembled in a hidden staging directory and appears at `package_dir` only once complete, so any `DbfError` (bad table, truncation or illegal trailer) leaves no package directory behind. The package contains:
+
+* `manifest.json` — format/version, physical row count, record size, trailer form, the verbatim 32-byte header and field descriptors, and for every member its file name, byte length and sha256 digest;
+* one `<FIELD>.bin` member per column holding that column's raw cell bytes for every physical row in order (`width * count` bytes);
+* `@deleted.bin` — one deletion-marker byte (`' '` or `'*'`) per physical row.
+
+The return value maps each case-sensitive field name, plus `@deleted` and `@manifest`, to its file name inside the package. The directory can be moved to another machine and used without the original table.
+
+`project_columns` takes 1–64 distinct original field names in the requested order and writes a `Table`-readable DBF outside the package directory. It opens only the manifest, the deletion member and the selected column members; missing or damaged unselected columns are irrelevant. Before writing anything it accepts the manifest (strict schema with cross-checked header/descriptors) and verifies every required member's exact length and sha256 digest, so a same-length replacement, a tampered byte or a symlinked member is refused with `DbfError`. The rebuilt table preserves physical row order, deletion state, the selected cells' original bytes, the field types/widths/decimals and the source trailer form; numeric sign and padding, blank numerics and unknown logicals keep their original semantics. The result is staged in a temp file and published with one atomic `os.replace`: an existing target's bytes are never modified on failure, and no target appears when none existed.
+
+Both entry points stream rows in bounded blocks and open member files in waves of at most eight, so they handle the full supported table (including 64 columns) under a 24-descriptor soft limit, with measured `tracemalloc` Python-heap peak growth comfortably below 4 MiB per call.
+
