@@ -317,9 +317,9 @@ class ArchiveCase(unittest.TestCase):
         dbf.edit(self.path, [(1, Decimal('1.25'), False,
                               Decimal('8.00'), False)])
         arch = dbf._ArchiveState(self.path)
-        count, record_size, base, head, _next = dbf._writer_open(arch)
+        count, record_size, base, head, _next, _gen = dbf._writer_open(arch)
         # Simulate a crash after the snapshot was staged but before replace.
-        tmp = dbf._materialize(arch, base, head, record_size, count)
+        tmp = dbf._materialize(arch, _gen, base, head, record_size, count)
         os.replace(tmp, arch.checkpoint_tmp)
         dbf._sync_dir(arch.dir)
         dbf._recover_checkpoint(arch)

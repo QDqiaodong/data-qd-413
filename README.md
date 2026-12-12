@@ -61,6 +61,25 @@ When `on_stage` is given it is called exactly twice: `on_stage("pending")` after
 
 On entry the view pins the latest committed version; `view.rows()` yields the same `(index, deleted, values)` tuples as `Table.rows()`, reconstructing that version by streaming the base table and overlaying its deltas. Iteration may stop at any record and resume later and still reads the pinned version, while views opened later (also from other processes) see later commits. A view only opens files for the duration of one `rows()` call, so a paused iterator holds no table file open and another process can complete a full read while the archivist is parked in a callback. Each open view leaves a small registry file that is reclaimed when its process disappears; `checkpoint` is refused while any view is open.
 
+## In-inspection cleanup: `dbf.compact(path, keep, *, on_stage=None)`
+
+Purges stale deleted rows while inspection views stay open and keep reading. The table keeps a character `PROBE` column and a numeric `VALUE` column and stays inside the existing record-count and table-byte budgets.
+
+* `keep` is a list of at most 64 distinct, one-based physical row numbers of **deleted** rows in the latest committed version that must be retained (an active row named there is simply kept like every other active row). Every other deleted row is removed; all active rows survive in their original order.
+* Survivors are renumbered contiguously from one and their record bytes come from the latest committed version. Apart from the record count, the original header, field layout and table trailer are byte-for-byte unchanged; an empty table is deliverable.
+* A new strictly increasing version is always committed and returned, even when no record is removed. The ordinary `edit` entry point keeps addressing rows by the latest physical numbering after every compact.
+* Each physical record carries a stable identity that survives renumbering. A compact freezes the previous generation into a small immutable pack (full bytes are stored only for removed rows), so views of every earlier generation can continue reading and re-traversing their own version with their own row numbers.
+* `on_stage` uses the same two callbacks as `edit`: `'pending'` means this round's data is durably persisted but not yet committed, `'committed'` means the commit is durable but the call has not returned. At either stop another process may open a fresh view and read the corresponding committed version. Exiting at `pending` leaves the original batch retryable unchanged; exiting at `committed` preserves the new version. From the commit onward, a plain `Table` on the original path reads the compacted result directly.
+
+## Review reinstatement: `view.reinstate(pairs)`
+
+Restores a mistakenly deleted measurement through a still-open, pinned view, using the row numbers the reviewer actually saw. Each pair is `(deleted_view_row, active_view_row)`, both interpreted in that view's own physical numbering; a batch holds 1–32 pairs and every row number in it must be a distinct integer.
+
+* The first row must be deleted and the second active in the view; both decoded `PROBE` values must be equal and non-empty.
+* Both original records must still exist, and from the view's version onward neither record's value nor deletion state may have had a committed change — a change back to the old value still invalidates it. Pure renumbering during a compact is not a change.
+* For each pair, the whole current table must contain exactly one active row carrying that probe: the row being replaced. This prevents substituting a different record that happens to share a row number or identical content after compaction.
+* The whole batch only swaps the two deletion markers per pair (every other byte is untouched) in a single commit, and returns the new version; the view remains open and keeps its pin. A closed view, an out-of-range number or any unmet condition raises `DbfError` and the entire batch takes no effect.
+
 ## Archiving: `dbf.checkpoint(path)`
 
 After every view is closed, `checkpoint` materialises the latest committed version onto `path` as a plain DBF (same header, record size and trailer), removes the now-incorporated deltas, and returns the archived version. The original `Table` then reads the latest result directly, and further `edit`/`open_view`/`checkpoint` cycles keep working with monotonically increasing version numbers. A crash inside the two-phase publish window leaves a complete snapshot that the next `edit`, `open_view` or `checkpoint` call finishes reconciling. Because only delta batches are retained between checkpoints, the sidecar directory stays small regardless of table size, and view iteration streams one record at a time.

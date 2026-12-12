@@ -12,6 +12,11 @@ Besides :class:`Table`, this module provides:
   version, safe to pause and resume while later batches commit;
 * :func:`checkpoint` -- materialise the latest committed version back onto
   the table path as an ordinary DBF;
+* :func:`compact` -- purge stale deleted rows (a chosen few may be kept)
+  while pinned views stay open and readable, committing a renumbered new
+  table version;
+* :meth:`View.reinstate` -- swap deletion flags back on records identified
+  through a pinned view's own row numbering, even after compaction;
 * :func:`pack_columns` -- split a healthy table into a portable, per-column
   delivery package with a self-describing, integrity-checked manifest;
 * :func:`project_columns` -- accept a subset of package members and rebuild
@@ -489,16 +494,40 @@ def recover(primary, mirror, target):
 #
 # On-disk layout (``<path>.dbview`` next to the table):
 #
-#   state.json        base_version, head_version and the next version id
-#   delta/vNNNN.bin   one committed batch (header + up to 64 raw records)
+#   state.json        base/head versions, next version id and the current
+#                     generation descriptor
+#   delta/gNNNN-vNNNNNNNN.bin
+#                     one committed batch (header + up to 64 raw records);
+#                     the generation prefix keeps chains from different
+#                     physical layouts apart after a compact renumbers rows
 #   journal/pending.bin
-#                     a fully persisted but not yet committed batch
+#                     a fully persisted but not yet committed edit batch
+#   journal/compact.bin
+#                     a fully persisted but not yet committed compact
+#   generation/gNNNN.index
+#                     the stable identity ids of the current head's physical
+#                     rows, one 64-bit little-endian id per row
+#   generation/gNNNN.pack
+#                     an immutable map handed to a child generation so the
+#                     parent's pinned views can still reconstruct its rows
+#   generation/gNNNN.hist
+#                     first pre-change raw bytes of each identity edited in
+#                     that generation (consumed when a pack supersedes it)
 #   view/<token>      one open view, reclaimed when its process is gone
 #   checkpoint.tmp    materialised DBF used by the two-phase checkpoint
+#
+# Stable identities make a record trackable across compactions: every
+# physical record carries an integer identity for its lifetime.  A compact
+# removes rows but never renames an identity; survivors keep theirs, so a
+# pinned view's old physical row number can always be mapped to the same
+# original record.  Old generations stay readable through their tiny packs
+# instead of full table copies, which bounds the on-disk footprint.
 #
 # All publications are same-directory temp file + ``os.replace`` followed by
 # a directory fsync, so an interruption at any point leaves either the old
 # or the new complete artefact; reopening reconciles the leftovers.
+
+_PACK_MAGIC = b'DBFPACK1'
 
 
 class _ArchiveState:
@@ -509,7 +538,10 @@ class _ArchiveState:
         self.delta_dir = os.path.join(self.dir, 'delta')
         self.journal_dir = os.path.join(self.dir, 'journal')
         self.view_dir = os.path.join(self.dir, 'view')
+        self.gen_dir = os.path.join(self.dir, 'generation')
         self.checkpoint_tmp = os.path.join(self.dir, 'checkpoint.tmp')
+        self.edit_journal = os.path.join(self.journal_dir, 'pending.bin')
+        self.compact_journal = os.path.join(self.journal_dir, 'compact.bin')
 
 
 def _sync_dir(path):
@@ -540,16 +572,90 @@ def _read_state(arch):
     with open(arch.state_file, 'r', encoding='ascii') as stream:
         data = json.load(stream)
     return (int(data['base_version']), int(data['head_version']),
-            int(data['next_version']))
+            int(data['next_version']), int(data['generation']))
 
 
-def _write_state(arch, base_version, head_version, next_version):
+def _write_state(arch, base_version, head_version, next_version, generation):
     payload = json.dumps({
         'base_version': base_version,
         'head_version': head_version,
         'next_version': next_version,
+        'generation': generation,
     }, sort_keys=True).encode('ascii')
     _atomic_write(arch.state_file, payload)
+
+
+def _gen_index_path(arch, generation):
+    return os.path.join(arch.gen_dir, 'g%04d.index' % generation)
+
+
+def _gen_pack_path(arch, generation):
+    return os.path.join(arch.gen_dir, 'g%04d.pack' % generation)
+
+
+def _gen_hist_path(arch, generation):
+    return os.path.join(arch.gen_dir, 'g%04d.hist' % generation)
+
+
+def _read_index(path):
+    """Load the current generation's identity index (one uint64 per row)."""
+    with open(path, 'rb') as stream:
+        blob = stream.read()
+    if len(blob) % 8:
+        raise DbfError('corrupt generation index')
+    return list(struct.unpack('<%dQ' % (len(blob) // 8), blob))
+
+
+def _write_index(path, ids):
+    payload = struct.pack('<%dQ' % len(ids), *ids) if ids else b''
+    _atomic_write(path, payload)
+
+
+def _read_hist(path):
+    """Load ``{identity: earliest raw record bytes}`` for one generation."""
+    if not os.path.exists(path):
+        return {}
+    with open(path, 'rb') as stream:
+        blob = stream.read()
+    if len(blob) < 4:
+        raise DbfError('corrupt generation history')
+    (total,) = struct.unpack_from('<I', blob, 0)
+    if total > 64 << 10:
+        raise DbfError('corrupt generation history')
+    history = {}
+    cursor = 4
+    for _ in range(total):
+        if len(blob) < cursor + 12:
+            raise DbfError('corrupt generation history')
+        identity, record_size = struct.unpack_from('<Q I', blob, cursor)
+        cursor += 12
+        if len(blob) < cursor + record_size:
+            raise DbfError('corrupt generation history')
+        history[identity] = blob[cursor:cursor + record_size]
+        cursor += record_size
+    if cursor != len(blob):
+        raise DbfError('corrupt generation history')
+    return history
+
+
+def _append_hist(path, entries):
+    """Append first-seen ``(identity, raw)`` pairs to a generation history.
+
+    ``entries`` is ordered by the batch; only identities not already stored
+    are appended, so the file always holds each identity's earliest
+    pre-change raw record.
+    """
+    history = _read_hist(path)
+    added = [(identity, raw) for identity, raw in entries
+             if identity not in history]
+    if not added:
+        return
+    out = bytearray(struct.pack('<I', len(history) + len(added)))
+    for identity, raw in history.items():
+        out += struct.pack('<Q I', identity, len(raw)) + raw
+    for identity, raw in added:
+        out += struct.pack('<Q I', identity, len(raw)) + raw
+    _atomic_write(path, bytes(out))
 
 
 def _probe_table(path):
@@ -599,21 +705,29 @@ def _unpack_batch(blob, expected_record_size):
     return version, parent, changes
 
 
-def _delta_path(arch, version):
-    return os.path.join(arch.delta_dir, 'v%08d.bin' % version)
+def _delta_path(arch, generation, version):
+    return os.path.join(
+        arch.delta_dir, 'g%04d-v%08d.bin' % (generation, version))
 
 
 def _list_deltas(arch):
+    """Return ``[(generation, version), ...]`` sorted by version."""
     try:
         names = os.listdir(arch.delta_dir)
     except FileNotFoundError:
         return []
-    versions = []
+    entries = []
     for name in names:
-        match = re.fullmatch(r'v(\d{8})\.bin', name)
+        match = re.fullmatch(r'g(\d{4})-v(\d{8})\.bin', name)
         if match:
-            versions.append(int(match.group(1)))
-    return sorted(versions)
+            entries.append((int(match.group(1)), int(match.group(2))))
+    return sorted(entries, key=lambda item: item[1])
+
+
+def _generation_deltas(arch, generation):
+    """Return the sorted committed version numbers of one generation."""
+    return [version for gen, version in _list_deltas(arch)
+            if gen == generation]
 
 
 def _proc_alive(pid, start_time):
@@ -678,7 +792,7 @@ def _recover_checkpoint(arch):
     if not os.path.exists(arch.checkpoint_tmp):
         return
     try:
-        base_version, head_version, _ = _read_state(arch)
+        base_version, head_version, _next, generation = _read_state(arch)
     except (OSError, ValueError, KeyError):
         # No committed state survived: the temp file cannot be a valid head.
         with contextlib.suppress(OSError):
@@ -690,11 +804,12 @@ def _recover_checkpoint(arch):
         # the fully persisted snapshot finishes the interrupted checkpoint.
         os.replace(arch.checkpoint_tmp, arch.path)
         _sync_dir(os.path.dirname(arch.path))
-        _write_state(arch, head_version, head_version, head_version + 1)
-        for version in _list_deltas(arch):
-            if version <= head_version:
+        _write_state(arch, head_version, head_version, head_version + 1,
+                     generation)
+        for gen, version in _list_deltas(arch):
+            if gen == generation and version <= head_version:
                 with contextlib.suppress(OSError):
-                    os.unlink(_delta_path(arch, version))
+                    os.unlink(_delta_path(arch, gen, version))
         _sync_dir(arch.delta_dir)
     else:
         # state already advanced: the replace happened (or path matches the
@@ -725,9 +840,11 @@ def _files_equal(left, right):
                 return True
 
 
-def _materialize(arch, base_version, head_version, record_size, count):
-    """Write the head version as a complete standalone DBF to a temp path."""
-    overrides = _load_overrides(arch, base_version, head_version, record_size)
+def _materialize(arch, generation, base_version, head_version, record_size,
+                 count):
+    """Write the current generation's head as a standalone DBF temp file."""
+    overrides = _load_overrides(arch, generation, base_version,
+                                head_version, record_size)
     fd, tmp = tempfile.mkstemp(prefix='.ckpt-', dir=arch.dir)
     try:
         with os.fdopen(fd, 'wb') as out, open(arch.path, 'rb') as base:
@@ -751,72 +868,471 @@ def _materialize(arch, base_version, head_version, record_size, count):
         raise
 
 
-def _writer_open(arch):
-    """Open/reconcile the archive for a serial writer and load the state."""
+def _load_overrides(arch, generation, base_version, head_version,
+                    record_size):
+    """Overlay one generation's deltas in ``(base, head]`` onto a dict."""
+    overrides = {}
+    for version in _generation_deltas(arch, generation):
+        if base_version < version <= head_version:
+            with open(_delta_path(arch, generation, version), 'rb') as stream:
+                blob = stream.read()
+            blob_version, _parent, changes = _unpack_batch(
+                blob, record_size)
+            if blob_version != version:
+                raise DbfError('corrupt archive state')
+            for row_no, raw in changes:
+                overrides[row_no] = raw
+    return overrides
+
+
+# ---------------------------------------------------------------------------
+# Generations: stable identities and immutable reconstruction packs
+# ---------------------------------------------------------------------------
+#
+# A compact writes a brand-new physical table (the child generation).  The
+# child's identity index maps each of its physical rows to the stable
+# identity of the original record.  The parent generation is frozen into a
+# small ``.pack`` describing, per parent physical row:
+#
+#   kind 0  survivor: just the row's stable identity.  Its bytes resolve by
+#           walking to the child generation; the child's retained history
+#           supplies the parent's own bytes whenever the row was edited in
+#           the child.  Pure renumbering never creates a history entry.
+#   kind 1  removed: the identity plus the full raw row bytes at compact
+#           time, because the identity disappears from every later table.
+#
+# A pack therefore holds full bytes only for removed rows; every survivor
+# costs a one-byte kind plus an eight-byte id.  Per-generation history files
+# are tiny (one raw record per ever-edited identity) and are retained for the
+# lifetime of the archive, which is what lets ancestor packs reconstruct
+# their exact bytes through any number of later compactions.
+
+
+def _read_pack(path):
+    """Parse an immutable generation pack into a list of row entries."""
+    with open(path, 'rb') as stream:
+        blob = stream.read()
+    if len(blob) < 44 or blob[:8] != _PACK_MAGIC:
+        raise DbfError('corrupt generation pack')
+    (magic_generation, base_version, child_generation, record_size,
+     row_count) = struct.unpack_from('<I I I I I', blob, 8)
+    cursor = 28
+    entries = []
+    for _ in range(row_count):
+        if len(blob) < cursor + 9:
+            raise DbfError('corrupt generation pack')
+        kind = blob[cursor]
+        (identity,) = struct.unpack_from('<Q', blob, cursor + 1)
+        cursor += 9
+        if kind == 0:
+            entries.append((0, identity, None))
+        elif kind == 1:
+            if len(blob) < cursor + record_size:
+                raise DbfError('corrupt generation pack')
+            entries.append((1, identity,
+                            blob[cursor:cursor + record_size]))
+            cursor += record_size
+        else:
+            raise DbfError('corrupt generation pack')
+    if len(blob) != cursor + 16:
+        raise DbfError('corrupt generation pack')
+    (foot_generation, foot_base, foot_child, foot_count) = \
+        struct.unpack_from('<I I I I', blob, cursor)
+    if (foot_generation != magic_generation or foot_base != base_version
+            or foot_child != child_generation or foot_count != row_count):
+        raise DbfError('corrupt generation pack')
+    return {
+        'generation': magic_generation,
+        'base_version': base_version,
+        'child': child_generation,
+        'record_size': record_size,
+        'entries': entries,
+    }
+
+
+def _pack_compact_journal(payload):
+    """Parse a persisted compact journal.
+
+    The 8-byte magic is followed by eight uint32 header fields, then one
+    entry per old row in the old generation's physical order:
+    ``(kind, identity[, raw])`` with kind 0 survivor and 1 removed.  It ends
+    with the new generation's identity ids in the new physical order.  This
+    is exactly the information needed to rebuild the immutable parent pack
+    after a crash.
+    """
+    if len(payload) < 40 or payload[:8] != _PACK_MAGIC:
+        raise DbfError('corrupt compact journal')
+    (old_generation, new_generation, old_base, old_head, new_version,
+     record_size, old_count, new_count) = struct.unpack_from(
+        '<I I I I I I I I', payload, 8)
+    cursor = 40
+    entries = []
+    for _ in range(old_count):
+        if len(payload) < cursor + 9:
+            raise DbfError('corrupt compact journal')
+        kind = payload[cursor]
+        (identity,) = struct.unpack_from('<Q', payload, cursor + 1)
+        cursor += 9
+        if kind == 0:
+            entries.append((0, identity, None))
+        elif kind == 1:
+            if len(payload) < cursor + record_size:
+                raise DbfError('corrupt compact journal')
+            entries.append((1, identity,
+                            payload[cursor:cursor + record_size]))
+            cursor += record_size
+        else:
+            raise DbfError('corrupt compact journal')
+    new_ids = []
+    for _ in range(new_count):
+        if len(payload) < cursor + 8:
+            raise DbfError('corrupt compact journal')
+        new_ids.append(struct.unpack_from('<Q', payload, cursor)[0])
+        cursor += 8
+    if cursor != len(payload):
+        raise DbfError('corrupt compact journal')
+    return {
+        'old_generation': old_generation,
+        'new_generation': new_generation,
+        'old_base': old_base,
+        'old_head': old_head,
+        'new_version': new_version,
+        'record_size': record_size,
+        'old_count': old_count,
+        'new_count': new_count,
+        'entries': entries,
+        'new_ids': new_ids,
+    }
+
+
+def _atomic_write_stream(target, producer):
+    """Atomically publish a file written by ``producer(fd_stream)``.
+
+    Like :func:`_atomic_write` but the payload is produced incrementally into
+    a temp file, so callers never have to hold a whole large payload in the
+    heap.  ``producer`` receives the open binary temp stream.
+    """
+    directory = os.path.dirname(target)
+    fd, tmp = tempfile.mkstemp(prefix='.tmp-', dir=directory)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            producer(stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, target)
+        _sync_dir(directory)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def _write_compact_journal(target, info):
+    """Stream the compact journal to ``target`` without buffering it whole."""
+    def producer(stream):
+        stream.write(_PACK_MAGIC)
+        stream.write(struct.pack(
+            '<I I I I I I I I', info['old_generation'],
+            info['new_generation'], info['old_base'], info['old_head'],
+            info['new_version'], info['record_size'], info['old_count'],
+            info['new_count']))
+        for kind, identity, raw in info['entries']:
+            if kind not in (0, 1):
+                raise DbfError('corrupt compact entry')
+            stream.write(bytes([kind]) + struct.pack('<Q', identity))
+            if kind == 1:
+                if raw is None or len(raw) != info['record_size']:
+                    raise DbfError('corrupt compact entry')
+                stream.write(raw)
+        for kind, identity, _raw in info['entries']:
+            if kind == 0:
+                stream.write(struct.pack('<Q', identity))
+
+    _atomic_write_stream(target, producer)
+
+
+def _write_pack(target, info):
+    """Stream the immutable parent pack to ``target``."""
+    def producer(stream):
+        stream.write(_PACK_MAGIC)
+        stream.write(struct.pack(
+            '<I I I I I', info['old_generation'], info['old_head'],
+            info['new_generation'], info['record_size'],
+            info['old_count']))
+        for kind, identity, raw in info['entries']:
+            stream.write(bytes([kind]) + struct.pack('<Q', identity))
+            if kind == 1:
+                stream.write(raw)
+        stream.write(struct.pack(
+            '<I I I I', info['old_generation'], info['old_head'],
+            info['new_generation'], info['old_count']))
+
+    _atomic_write_stream(target, producer)
+
+
+def _open_generation(arch, generation):
+    """Open the pack stream and index needed to reconstruct a generation.
+
+    The current generation has no pack: its physical table is still on
+    ``path`` and its identity index resolves rows directly.  Returns a
+    context manager yielding ``(kind, info)`` where ``kind`` is ``'pack'``
+    (with parsed pack info plus an open stream) or ``'current'`` (with the
+    identity index).
+    """
+    return _GenerationReader(arch, generation)
+
+
+class _GenerationReader:
+    def __init__(self, arch, generation):
+        self._arch = arch
+        self._generation = generation
+        self.info = None
+
+    def __enter__(self):
+        arch = self._arch
+        _base, _head, _next, current = _read_state(arch)
+        if self._generation == current:
+            self.info = ('current', _read_index(
+                _gen_index_path(arch, current)))
+            return self.info
+        # Pack generations are fully self-describing: the immutable pack
+        # plus later packs/index/history reconstruct every row without
+        # touching the current physical table for the pack's own metadata.
+        self.info = ('pack', _read_pack(
+            _gen_pack_path(arch, self._generation)))
+        return self.info
+
+    def __exit__(self, exc_type, exc, traceback):
+        return False
+
+
+def _generation_base_rows(arch, generation, record_size):
+    """Yield each base-version raw record of ``generation`` in physical order.
+
+    Survivor rows are resolved lazily through the child chain, so the
+    generator never holds a whole table in memory; removed rows carry their
+    bytes inline in the pack.
+    """
+    with _open_generation(arch, generation) as opened:
+        if opened[0] == 'current':
+            ids = opened[1]
+            with open(arch.path, 'rb') as stream:
+                count, table_record_size, _fields, _, _ = load_header(stream)
+                if count != len(ids) or table_record_size != record_size:
+                    raise DbfError('corrupt generation index')
+                for identity in ids:
+                    yield identity, read_exact(stream, record_size)
+            return
+
+        info = opened[1]
+        if info['record_size'] != record_size:
+            raise DbfError('corrupt generation pack')
+        entries = info['entries']
+        child = info['child']
+        # Resolve every survivor by streaming the child's base once.  The
+        # child yields identities in its own physical order, and survivors
+        # appear in the parent in the same relative order, so a small pending
+        # map matches them without holding a whole table in memory.
+        survivor_ids = [identity for kind, identity, _raw in entries
+                        if kind == 0]
+        survivor_bytes = {}
+        child_iter = iter(
+            _generation_base_rows(arch, child, record_size))
+        # This generation's own history holds, for every identity edited
+        # while the generation was current, the bytes just before its first
+        # edit -- exactly the generation's base bytes.  The recursion below
+        # applies the same rule at every level of the pack chain.
+        history = _read_hist(_gen_hist_path(arch, generation))
+        pending = {}
+        try:
+            for wanted in survivor_ids:
+                while wanted not in pending:
+                    child_identity, child_raw = next(child_iter)
+                    pending[child_identity] = child_raw
+                child_raw = pending.pop(wanted)
+                survivor_bytes[wanted] = history.get(wanted, child_raw)
+        except StopIteration:
+            raise DbfError('corrupt generation pack chain')
+        # Drain the child generator so its files close deterministically.
+        for _ in child_iter:
+            pass
+        # Re-emit in the parent generation's physical order.
+        for kind, identity, raw in entries:
+            if kind == 0:
+                yield identity, survivor_bytes[identity]
+            else:
+                yield identity, raw
+
+
+def _generation_rows(arch, generation, base_version, head_version,
+                     record_size):
+    """Yield ``(physical_no, identity, raw, deleted)`` for a pinned version.
+
+    The base records are overlaid with the generation's committed deltas up
+    to ``head_version``; deltas address physical rows of this generation.
+    """
+    overrides = _load_overrides(arch, generation, base_version,
+                                head_version, record_size)
+    for physical_no, (identity, base_raw) in enumerate(
+            _generation_base_rows(arch, generation, record_size), start=1):
+        raw = overrides.get(physical_no, base_raw)
+        if raw[:1] not in (b' ', b'*'):
+            raise DbfError('invalid deletion marker')
+        yield physical_no, identity, raw, raw[:1] == b'*'
+
+
+def _validate_current_chain(arch, generation, base_version, head_version,
+                            record_size):
+    """Validate the current generation's committed delta chain.
+
+    Deltas belonging to older, frozen generations are history for pinned
+    views and take no part in the current generation's parent chain.
+    """
+    parent = base_version
+    for version in _generation_deltas(arch, generation):
+        # Deltas older than the current base can only be retained history of
+        # a previous base of the same generation (e.g. after a checkpoint).
+        if version <= base_version:
+            continue
+        if version > head_version:
+            # Orphan of an interrupted commit (delta written, state never
+            # advanced); the serial writer discards it on reconciliation.
+            with contextlib.suppress(OSError):
+                os.unlink(_delta_path(arch, generation, version))
+            _sync_dir(arch.delta_dir)
+            continue
+        with open(_delta_path(arch, generation, version), 'rb') as stream:
+            blob = stream.read()
+        blob_version, blob_parent, _changes = _unpack_batch(
+            blob, record_size)
+        if blob_version != version or blob_parent != parent:
+            raise DbfError('corrupt archive state')
+        parent = version
+    if parent != head_version:
+        raise DbfError('corrupt archive state')
+
+
+def _finish_committed_compact(arch, journal_path):
+    """Complete a compact whose process died after the durable commit."""
+    with open(journal_path, 'rb') as stream:
+        info = _pack_compact_journal(stream.read())
+    new_generation = info['new_generation']
+    new_version = info['new_version']
+    # Publish the staged table if the replace did not run.
+    snapshot = os.path.join(arch.gen_dir,
+                            'g%04d.snapshot' % new_generation)
+    if os.path.exists(snapshot):
+        os.replace(snapshot, arch.path)
+        _sync_dir(os.path.dirname(arch.path))
+    # Freeze the old generation's pack from the journal's ordered rows.
+    pack_path = _gen_pack_path(arch, info['old_generation'])
+    if not os.path.exists(pack_path):
+        _write_pack(pack_path, info)
+    # Adopt the new identity index if the state update did not run.
+    index_path = _gen_index_path(arch, new_generation)
+    if not os.path.exists(index_path):
+        _write_index(index_path, info['new_ids'])
+    _sync_dir(arch.gen_dir)
+    state = _read_state(arch)
+    if state[3] != new_generation:
+        _write_state(arch, new_version, new_version, new_version + 1,
+                     new_generation)
+    # The parent's history file is retained: ancestor packs keep resolving
+    # their edited base rows through it across later compactions.
+    with contextlib.suppress(OSError):
+        os.unlink(arch.compact_journal)
+        _sync_dir(arch.journal_dir)
+
+
+def _rollback_pending_compact(arch):
+    """Discard every artefact of a compact that never committed."""
+    with open(arch.compact_journal, 'rb') as stream:
+        info = _pack_compact_journal(stream.read())
+    new_generation = info['new_generation']
+    for path in (_gen_index_path(arch, new_generation),
+                 os.path.join(arch.gen_dir,
+                              'g%04d.snapshot' % new_generation),
+                 _gen_pack_path(arch, info['old_generation'])):
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+    with contextlib.suppress(OSError):
+        os.unlink(arch.compact_journal)
+    _sync_dir(arch.gen_dir)
+    _sync_dir(arch.journal_dir)
+
+
+def _reconcile(arch, *, writer):
+    """Reconcile crash leftovers and load the current archive state.
+
+    Writers own the journal and roll pending work back; readers never remove
+    a pending compact (another process may still be committing) but do finish
+    an already-committed compact so new views see the newest version.
+    """
     if not os.path.exists(arch.path):
         raise DbfError('DBF table does not exist')
     os.makedirs(arch.delta_dir, exist_ok=True)
     os.makedirs(arch.journal_dir, exist_ok=True)
     os.makedirs(arch.view_dir, exist_ok=True)
+    os.makedirs(arch.gen_dir, exist_ok=True)
 
     if not os.path.exists(arch.state_file):
         # First ever use: the table itself must be a healthy DBF.
         count, record_size, _fields = _probe_table(arch.path)
-        _write_state(arch, 0, 0, 1)
+        _write_state(arch, 0, 0, 1, 0)
+        _write_index(_gen_index_path(arch, 0), list(range(1, count + 1)))
         _sync_dir(arch.dir)
-        return count, record_size, 0, 0, 1
+        return count, record_size, 0, 0, 1, 0
 
     _recover_checkpoint(arch)
-    base_version, head_version, next_version = _read_state(arch)
 
-    # The base table layout must still match the deltas built on top of it.
+    if os.path.exists(arch.compact_journal):
+        with open(arch.compact_journal, 'rb') as stream:
+            info = _pack_compact_journal(stream.read())
+        state = _read_state(arch)
+        snapshot = os.path.join(
+            arch.gen_dir, 'g%04d.snapshot' % info['new_generation'])
+        # The state advertises the new generation once the commit is fully
+        # recorded; earlier, the disappearance of the staged snapshot proves
+        # the atomic replace onto the table path already happened, so the
+        # commit must be finished rather than rolled back.
+        committed = (state[3] == info['new_generation']
+                     or not os.path.exists(snapshot))
+        if committed:
+            _finish_committed_compact(arch, arch.compact_journal)
+        elif writer:
+            _rollback_pending_compact(arch)
+        # Readers leave a pending compact untouched: the table at path and
+        # the state still describe the previous, fully committed generation.
+
+    base_version, head_version, next_version, generation = _read_state(arch)
+
     with open(arch.path, 'rb') as stream:
         count, record_size, _fields, _, _ = load_header(stream)
 
-    # Validate the retained delta chain and drop deltas beyond head (they
-    # can only be orphans of an interrupted commit).
-    parent = base_version
-    for version in _list_deltas(arch):
-        if version <= base_version:
-            with contextlib.suppress(OSError):
-                os.unlink(_delta_path(arch, version))
-            continue
-        if version <= head_version:
-            with open(_delta_path(arch, version), 'rb') as stream:
-                blob = stream.read()
-            blob_version, blob_parent, _changes = _unpack_batch(
-                blob, record_size)
-            if blob_version != version or blob_parent != parent:
-                raise DbfError('corrupt archive state')
-            parent = version
-        else:
-            with contextlib.suppress(OSError):
-                os.unlink(_delta_path(arch, version))
-    if parent != head_version:
-        raise DbfError('corrupt archive state')
+    ids = _read_index(_gen_index_path(arch, generation))
+    if len(ids) != count:
+        raise DbfError('corrupt generation index')
 
-    # Only the single serial writer reconciles here; its own stale journals
-    # from an earlier process interruption are rolled back wholesale.
-    journal = os.path.join(arch.journal_dir, 'pending.bin')
-    if os.path.exists(journal):
-        os.unlink(journal)
-        _sync_dir(arch.journal_dir)
+    if writer:
+        # Only the single serial writer reconciles here; its own stale edit
+        # journal from an earlier interruption is rolled back wholesale.
+        if os.path.exists(arch.edit_journal):
+            os.unlink(arch.edit_journal)
+            _sync_dir(arch.journal_dir)
 
-    return count, record_size, base_version, head_version, next_version
+    _validate_current_chain(arch, generation, base_version, head_version,
+                            record_size)
+    return count, record_size, base_version, head_version, next_version, \
+        generation
+
+def _writer_open(arch):
+    """Open/reconcile the archive for the serial writer and load state."""
+    return _reconcile(arch, writer=True)
 
 
-def _load_overrides(arch, base_version, head_version, record_size):
-    """Overlay every delta in ``(base_version, head_version]`` onto a dict."""
-    overrides = {}
-    for version in range(base_version + 1, head_version + 1):
-        with open(_delta_path(arch, version), 'rb') as stream:
-            blob = stream.read()
-        blob_version, _parent, changes = _unpack_batch(blob, record_size)
-        if blob_version != version:
-            raise DbfError('corrupt archive state')
-        for row_no, raw in changes:
-            overrides[row_no] = raw
-    return overrides
+def _reader_open(arch):
+    """Open/reconcile the archive for a pinned read view."""
+    return _reconcile(arch, writer=False)
 
 
 def _encode_numeric(field, value):
@@ -861,8 +1377,8 @@ def edit(path, edits, *, on_stage=None):
     and nothing is persisted.  Returns the new committed version number.
     """
     arch = _ArchiveState(path)
-    count, record_size, base_version, head_version, next_version = \
-        _writer_open(arch)
+    count, record_size, base_version, head_version, next_version, \
+        generation = _writer_open(arch)
 
     if not isinstance(edits, (list, tuple)) or not (1 <= len(edits) <= 64):
         raise DbfError('a batch must contain 1 to 64 edits')
@@ -897,6 +1413,7 @@ def edit(path, edits, *, on_stage=None):
 
     # Locate the VALUE field and check preconditions against the head
     # version, streaming the base table once.
+    ids = _read_index(_gen_index_path(arch, generation))
     with open(arch.path, 'rb') as stream:
         header_count, header_record_size, fields, _, _ = load_header(stream)
         value_field = None
@@ -913,8 +1430,8 @@ def edit(path, edits, *, on_stage=None):
         wanted = sorted(seen_rows)
         wanted_set = set(wanted)
         head_raw = {}
-        overrides = _load_overrides(arch, base_version, head_version,
-                                    header_record_size)
+        overrides = _load_overrides(arch, generation, base_version,
+                                    head_version, header_record_size)
         for row_no in range(1, header_count + 1):
             raw = read_exact(stream, header_record_size)
             if row_no in wanted_set:
@@ -922,6 +1439,7 @@ def edit(path, edits, *, on_stage=None):
         read_trailer(stream)
 
     new_changes = []
+    hist_entries = []
     for row_no, old_value, old_deleted, new_value, new_deleted in parsed:
         raw = head_raw[row_no]
         marker = raw[:1]
@@ -943,18 +1461,23 @@ def edit(path, edits, *, on_stage=None):
         new_raw[value_offset:value_offset + value_field.width] = \
             _encode_numeric(value_field, new_value)
         new_changes.append((row_no, bytes(new_raw)))
+        # Preserve the pre-change bytes under the row's stable identity so a
+        # later compact can still reconstruct this generation's base rows.
+        hist_entries.append((ids[row_no - 1], raw))
 
-    journal = os.path.join(arch.journal_dir, 'pending.bin')
+    journal = arch.edit_journal
     payload = _pack_batch(next_version, head_version, record_size,
                           new_changes)
     _atomic_write(journal, payload)
     if on_stage is not None:
         on_stage('pending')
 
-    delta = _delta_path(arch, next_version)
+    delta = _delta_path(arch, generation, next_version)
     _atomic_write(delta, payload)
+    # The history must be durable before the state advertises the commit.
+    _append_hist(_gen_hist_path(arch, generation), hist_entries)
     new_head = next_version
-    _write_state(arch, base_version, new_head, new_head + 1)
+    _write_state(arch, base_version, new_head, new_head + 1, generation)
     # The journal has served its purpose; removing it keeps the on-disk
     # footprint bounded while the committed delta is already durable.
     with contextlib.suppress(OSError):
@@ -966,11 +1489,23 @@ def edit(path, edits, *, on_stage=None):
 
 
 class View:
-    """A read-only handle pinned to one committed version of one table."""
+    """A read-only handle pinned to one committed version of one table.
 
-    def __init__(self, arch, version, token, registry):
+    The pin records both a version and the generation whose physical row
+    numbering the view interprets.  A later compact renumbers rows into a new
+    generation, but this view keeps reconstructing its own generation through
+    the immutable generation packs, so old physical row numbers stay valid
+    for the view's whole lifetime.
+    """
+
+    def __init__(self, arch, version, generation, base_version, record_size,
+                 fields, token, registry):
         self._arch = arch
         self._version = version
+        self._generation = generation
+        self._base_version = base_version
+        self._record_size = record_size
+        self._fields = fields
         self._token = token
         self._registry = registry
         self._closed = False
@@ -979,31 +1514,221 @@ class View:
     def version(self):
         return self._version
 
+    def _rows(self):
+        """Internal: yield ``(physical_no, identity, raw, deleted, data)``."""
+        for physical_no, identity, raw, deleted in _generation_rows(
+                self._arch, self._generation, self._base_version,
+                self._version, self._record_size):
+            data = {}
+            offset = 1
+            for field in self._fields:
+                data[field.name] = field.value(
+                    raw[offset:offset + field.width])
+                offset += field.width
+            yield physical_no, identity, raw, deleted, data
+
     def rows(self):
         if self._closed:
             raise DbfError('view is closed')
-        with open(self._arch.path, 'rb') as stream:
-            count, record_size, fields, _, _ = load_header(stream)
-            base_version, _head, _next = _read_state(self._arch)
-            if self._version < base_version:
-                # The registry blocks checkpointing while a view is open, so
-                # this can only indicate tampering with the archive.
-                raise DbfError('pinned view version was archived')
-            overrides = _load_overrides(self._arch, base_version,
-                                        self._version, record_size)
-            for index in range(1, count + 1):
+        for physical_no, _identity, _raw, deleted, data in self._rows():
+            yield physical_no, deleted, data
+
+    def reinstate(self, pairs):
+        """Swap deletion flags for mistaken deletions seen through this view.
+
+        Each pair is ``(deleted_view_row, active_view_row)`` in the view's
+        own physical numbering.  The two records must still exist, carry the
+        same non-empty decoded ``PROBE``, be untouched by any committed
+        change since the view's version (a change back to the old value
+        counts), and the probe must have exactly one active row in the whole
+        current table -- the row being replaced.  All pairs swap only their
+        deletion markers in one commit; any failure rejects the whole batch.
+        Returns the new committed version; the view stays open and pinned.
+        """
+        if self._closed:
+            raise DbfError('view is closed')
+        if not isinstance(pairs, (list, tuple)) or not (1 <= len(pairs) <= 32):
+            raise DbfError('reinstate expects 1 to 32 pairs')
+
+        requested = []
+        all_numbers = []
+        for pair in pairs:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                raise DbfError('each reinstate item must be a pair')
+            deleted_row, active_row = pair
+            if isinstance(deleted_row, bool) or not isinstance(
+                    deleted_row, int) or isinstance(active_row, bool) \
+                    or not isinstance(active_row, int):
+                raise DbfError('row numbers must be integers')
+            requested.append((deleted_row, active_row))
+            all_numbers.extend((deleted_row, active_row))
+        if len(all_numbers) != len(set(all_numbers)):
+            raise DbfError('row numbers in a batch must be distinct')
+
+        arch = self._arch
+        count, record_size, base_version, head_version, next_version, \
+            current_generation = _writer_open(arch)
+        if record_size != self._record_size:
+            raise DbfError('table layout changed')
+
+        # Snapshot the view's pinned version once: physical number ->
+        # (identity, raw, deleted, probe).
+        probe_field = None
+        probe_offset = 1
+        for field in self._fields:
+            if field.name.upper() == 'PROBE':
+                if field.kind != 'C':
+                    raise DbfError('PROBE field must be character')
+                probe_field = field
+                break
+            probe_offset += field.width
+        if probe_field is None:
+            raise DbfError('table has no PROBE field')
+
+        view_count = 0
+        view_rows = {}
+        for physical_no, identity, raw, deleted, _data in self._rows():
+            view_count += 1
+            view_rows[physical_no] = (identity, raw, deleted)
+
+        wanted = set(all_numbers)
+        for number in wanted:
+            if not 1 <= number <= view_count:
+                raise DbfError('row number does not exist in the view')
+
+        # Every identity named in the batch must be free of committed changes
+        # after the view's version.  Scan the current generation chain and,
+        # where the view predates a compact, the frozen packs' later chains.
+        touched_identities = {view_rows[number][0] for number in wanted}
+        self._check_unchanged(arch, touched_identities)
+
+        # Snapshot the current head table once: identity -> (physical, raw,
+        # deleted), plus the active count per probe.
+        current_ids = _read_index(
+            _gen_index_path(arch, current_generation))
+        overrides = _load_overrides(arch, current_generation, base_version,
+                                    head_version, record_size)
+        current_by_identity = {}
+        active_probe_count = {}
+        with open(arch.path, 'rb') as stream:
+            _c, _rs, fields, _, _ = load_header(stream)
+            for physical_no in range(1, count + 1):
                 raw = read_exact(stream, record_size)
-                raw = overrides.get(index, raw)
-                if raw[:1] not in (b' ', b'*'):
-                    raise DbfError('invalid deletion marker')
-                data = {}
-                offset = 1
-                for field in fields:
-                    data[field.name] = field.value(
-                        raw[offset:offset + field.width])
-                    offset += field.width
-                yield index, raw[:1] == b'*', data
+                raw = overrides.get(physical_no, raw)
+                identity = current_ids[physical_no - 1]
+                deleted = raw[:1] == b'*'
+                current_by_identity[identity] = (physical_no, raw, deleted)
+                if not deleted:
+                    probe = probe_field.value(
+                        raw[probe_offset:probe_offset + probe_field.width])
+                    active_probe_count[probe] = \
+                        active_probe_count.get(probe, 0) + 1
             read_trailer(stream)
+
+        changes = []
+        hist_entries = []
+        for deleted_row, active_row in requested:
+            del_identity, del_raw, del_deleted = view_rows[deleted_row]
+            act_identity, act_raw, act_deleted = view_rows[active_row]
+            if not del_deleted or act_deleted:
+                raise DbfError('reinstate pair has the wrong deletion states')
+            del_probe = probe_field.value(
+                del_raw[probe_offset:probe_offset + probe_field.width])
+            act_probe = probe_field.value(
+                act_raw[probe_offset:probe_offset + probe_field.width])
+            if not del_probe or del_probe != act_probe:
+                raise DbfError('PROBE values must match and be non-empty')
+
+            # Both original records must still be present in the current
+            # table (a removed record would be missing from the index).
+            if del_identity not in current_by_identity or \
+                    act_identity not in current_by_identity:
+                raise DbfError('an original record no longer exists')
+            del_cur_pos, del_cur_raw, del_cur_deleted = \
+                current_by_identity[del_identity]
+            act_cur_pos, act_cur_raw, act_cur_deleted = \
+                current_by_identity[act_identity]
+            if del_cur_deleted is not True or act_cur_deleted is not False:
+                raise DbfError('current deletion states do not qualify')
+
+            # Exactly one active row for that probe in the whole current
+            # table, and it must be the row the pair asks to replace.
+            if active_probe_count.get(del_probe, 0) != 1:
+                raise DbfError('probe is active on more than one row')
+
+            # Swap only the deletion markers; every other byte is untouched.
+            new_del_raw = bytearray(del_cur_raw)
+            new_del_raw[0] = ord(' ')
+            new_act_raw = bytearray(act_cur_raw)
+            new_act_raw[0] = ord('*')
+            changes.append((del_cur_pos, bytes(new_del_raw)))
+            changes.append((act_cur_pos, bytes(new_act_raw)))
+            hist_entries.append((del_identity, del_cur_raw))
+            hist_entries.append((act_identity, act_cur_raw))
+
+        if len({pos for pos, _raw in changes}) != len(changes):
+            raise DbfError('row numbers in a batch must be distinct')
+
+        journal = arch.edit_journal
+        payload = _pack_batch(next_version, head_version, record_size,
+                              changes)
+        _atomic_write(journal, payload)
+        delta = _delta_path(arch, current_generation, next_version)
+        _atomic_write(delta, payload)
+        _append_hist(_gen_hist_path(arch, current_generation), hist_entries)
+        new_head = next_version
+        _write_state(arch, base_version, new_head, new_head + 1,
+                     current_generation)
+        with contextlib.suppress(OSError):
+            os.unlink(journal)
+            _sync_dir(arch.journal_dir)
+        return new_head
+
+    def _check_unchanged(self, arch, identities):
+        """Fail if any identity in ``identities`` changed after the pin.
+
+        A committed edit touching the identity invalidates the pair even when
+        the new value happens to equal the old one; pure renumbering during a
+        compact is not a change and is ignored.
+        """
+        identities = set(identities)
+        _base, _head, _next, current_generation = _read_state(arch)
+        current_ids = None
+        pack_cache = {}
+        # Current- and older-generation deltas newer than the pin.
+        for gen, version in _list_deltas(arch):
+            if version <= self._version:
+                continue
+            with open(_delta_path(arch, gen, version), 'rb') as stream:
+                blob = stream.read()
+            _v, _parent, batch = _unpack_batch(blob, self._record_size)
+            touched_rows = {row for row, _raw in batch}
+            if gen == current_generation:
+                if current_ids is None:
+                    current_ids = _read_index(
+                        _gen_index_path(arch, gen))
+                touched = {current_ids[row - 1] for row in touched_rows}
+            else:
+                # An older generation: map its physical rows through its pack.
+                if gen not in pack_cache:
+                    pack_cache[gen] = self._pack_identities(
+                        arch, gen, touched_rows)
+                else:
+                    pack_cache[gen] |= self._pack_identities(
+                        arch, gen, touched_rows)
+                touched = pack_cache[gen]
+            if touched & identities:
+                raise DbfError('record changed after the view was pinned')
+
+    @staticmethod
+    def _pack_identities(arch, generation, physical_rows):
+        info = _read_pack(_gen_pack_path(arch, generation))
+        result = set()
+        for physical_no, (kind, identity, _raw) in enumerate(
+                info['entries'], start=1):
+            if physical_no in physical_rows:
+                result.add(identity)
+        return result
 
     def close(self):
         if self._closed:
@@ -1026,43 +1751,21 @@ def open_view(path):
     """Pin the latest committed version and yield a streaming :class:`View`.
 
     Iteration can pause at any record and resume later against the same
-    version; corrections committed afterwards never change this view.  New
-    views opened by other processes see those later commits.  State left by
-    a process that died mid-batch or mid-checkpoint is reconciled without
-    discarding any committed version.
+    version; corrections or compactions committed afterwards never change
+    this view, which keeps reconstructing its pinned generation.  New views
+    opened by other processes see those later commits.  State left by a
+    process that died mid-batch, mid-compact or mid-checkpoint is reconciled
+    without discarding any committed version.
     """
     arch = _ArchiveState(path)
-    if not os.path.exists(arch.path):
-        raise DbfError('DBF table does not exist')
-    os.makedirs(arch.delta_dir, exist_ok=True)
-    os.makedirs(arch.journal_dir, exist_ok=True)
-    os.makedirs(arch.view_dir, exist_ok=True)
-
-    if not os.path.exists(arch.state_file):
-        _probe_table(arch.path)
-        _write_state(arch, 0, 0, 1)
-        _sync_dir(arch.dir)
-
-    _recover_checkpoint(arch)
+    count, record_size, base_version, head_version, _next, generation = \
+        _reader_open(arch)
     _reclaim_views(arch)
-    base_version, head_version, _next = _read_state(arch)
 
-    # Validate the pinned chain eagerly so opening a view fails fast on a
-    # damaged archive.
+    # Load the layout once; all generations share the same field layout,
+    # only the record count and physical numbering differ across compacts.
     with open(arch.path, 'rb') as stream:
-        _count, record_size, _fields, _, _ = load_header(stream)
-    parent = base_version
-    for version in _list_deltas(arch):
-        if base_version < version <= head_version:
-            with open(_delta_path(arch, version), 'rb') as delta_stream:
-                blob = delta_stream.read()
-            blob_version, blob_parent, _changes = _unpack_batch(
-                blob, record_size)
-            if blob_version != version or blob_parent != parent:
-                raise DbfError('corrupt archive state')
-            parent = version
-    if parent != head_version:
-        raise DbfError('corrupt archive state')
+        _c, _rs, fields, _, _ = load_header(stream)
 
     token = _registry_token()
     registry = os.path.join(arch.view_dir, token)
@@ -1078,13 +1781,181 @@ def open_view(path):
         'pid': os.getpid(),
         'start_time': start_time,
         'version': head_version,
+        'generation': generation,
+        'base_version': base_version,
     }, sort_keys=True).encode('ascii'))
 
-    view = View(arch, head_version, token, registry)
+    view = View(arch, head_version, generation, base_version, record_size,
+                fields, token, registry)
     try:
         yield view
     finally:
         view.close()
+
+
+def compact(path, keep, *, on_stage=None):
+    """Purge stale deleted rows while views stay open.
+
+    ``keep`` is the list (up to 64 distinct numbers) of one-based physical
+    row numbers, in the latest committed version, of deleted rows that must
+    survive; every other deleted row is removed and all active rows survive
+    in their original order.  Survivors are renumbered contiguously, the row
+    bytes come from the latest committed version, and the header (apart from
+    the record count), layout and trailer are unchanged.  A new strictly
+    increasing version is always committed and returned, even when no row is
+    removed; an empty table is deliverable as well.
+
+    The old physical table never disappears from pinned views: stable row
+    identities and an immutable generation pack let older views keep reading
+    and re-traversing their own version.  ``on_stage`` mirrors :func:`edit`:
+    ``'pending'`` after the work is durably staged but uncommitted (an exit
+    there allows an identical retry), ``'committed'`` after the durable
+    commit but before the return (an exit there preserves the new version).
+    """
+    arch = _ArchiveState(path)
+    count, record_size, base_version, head_version, next_version, \
+        generation = _writer_open(arch)
+
+    if not isinstance(keep, (list, tuple)) or len(keep) > 64:
+        raise DbfError('keep must be a list of at most 64 row numbers')
+    keep_set = set()
+    for row_no in keep:
+        if isinstance(row_no, bool) or not isinstance(row_no, int):
+            raise DbfError('keep row numbers must be integers')
+        if not 1 <= row_no <= count:
+            raise DbfError('keep row number does not exist')
+        if row_no in keep_set:
+            raise DbfError('duplicate keep row number')
+        keep_set.add(row_no)
+
+    # Stream the head version in a single pass: validate every row, decide
+    # its fate, write survivors straight into the new snapshot and build the
+    # compact journal entries.  Only removed rows (a handful) and identity
+    # ids (eight bytes each) are retained, so a 25 MiB table never lands in
+    # the Python heap.
+    ids = _read_index(_gen_index_path(arch, generation))
+    overrides = _load_overrides(arch, generation, base_version,
+                                head_version, record_size)
+    new_generation = generation + 1
+    new_version = next_version
+    snapshot = os.path.join(arch.gen_dir,
+                           'g%04d.snapshot' % new_generation)
+    fd, tmp = tempfile.mkstemp(prefix='.compact-', dir=arch.gen_dir)
+    journal_entries = []
+    new_count = 0
+    try:
+        with os.fdopen(fd, 'wb') as out, open(arch.path, 'rb') as stream:
+            header = read_exact(stream, 32)
+            header_size = struct.unpack_from('<H', header, 8)[0]
+            layout_tail = read_exact(stream, header_size - 32)
+            _c, _rs, fields, _, _ = load_header(
+                BytesIO(header + layout_tail))
+            new_header = bytearray(header)
+            # Reserve the record-count slot; patch it after the pass.
+            struct.pack_into('<I', new_header, 4, 0)
+            out.write(bytes(new_header))
+            out.write(layout_tail)
+
+            for physical_no in range(1, count + 1):
+                raw = read_exact(stream, record_size)
+                raw = overrides.get(physical_no, raw)
+                if raw[:1] not in (b' ', b'*'):
+                    raise DbfError('invalid deletion marker')
+                offset = 1
+                for field in fields:
+                    field.value(raw[offset:offset + field.width])
+                    offset += field.width
+                identity = ids[physical_no - 1]
+                deleted = raw[:1] == b'*'
+                if deleted and physical_no not in keep_set:
+                    # Removed deleted row: its last committed bytes are
+                    # inlined because the identity leaves every later table.
+                    journal_entries.append((1, identity, raw))
+                    continue
+                # Survivor: carry only the identity; the parent pack resolves
+                # its bytes through the child (plus retained history).
+                journal_entries.append((0, identity, None))
+                out.write(raw)
+                new_count += 1
+            trailer = stream.read()
+            if trailer not in (b'', b'\x1a'):
+                raise DbfError('unexpected bytes after table')
+            out.write(trailer)
+            out.flush()
+            os.fsync(out.fileno())
+            out.seek(4)
+            out.write(struct.pack('<I', new_count))
+            out.flush()
+            os.fsync(out.fileno())
+
+        os.replace(tmp, snapshot)
+        _sync_dir(arch.gen_dir)
+
+        # The new identity index follows the survivor order; write it in
+        # bounded chunks rather than materialising one giant packed blob.
+        index_path = _gen_index_path(arch, new_generation)
+        index_fd, index_tmp = tempfile.mkstemp(
+            prefix='.idx-', dir=arch.gen_dir)
+        try:
+            with os.fdopen(index_fd, 'wb') as idx:
+                chunk = []
+                for kind, identity, _raw in journal_entries:
+                    if kind == 0:
+                        chunk.append(identity)
+                        if len(chunk) == 4096:
+                            idx.write(struct.pack('<%dQ' % len(chunk),
+                                                  *chunk))
+                            chunk.clear()
+                if chunk:
+                    idx.write(struct.pack('<%dQ' % len(chunk), *chunk))
+                idx.flush()
+                os.fsync(idx.fileno())
+            os.replace(index_tmp, index_path)
+            _sync_dir(arch.gen_dir)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(index_tmp)
+            raise
+
+        info = {
+            'old_generation': generation,
+            'new_generation': new_generation,
+            'old_base': base_version,
+            'old_head': head_version,
+            'new_version': new_version,
+            'record_size': record_size,
+            'old_count': count,
+            'new_count': new_count,
+            'entries': journal_entries,
+        }
+
+        # Durable pending stage: journal + snapshot + new index are all on
+        # disk, but the state still advertises the previous generation.
+        _write_compact_journal(arch.compact_journal, info)
+        if on_stage is not None:
+            on_stage('pending')
+
+        # Commit: freeze the parent pack, publish the table and advance the
+        # state in an order every crash can reconcile.
+        _write_pack(_gen_pack_path(arch, generation), info)
+        _sync_dir(arch.gen_dir)
+        os.replace(snapshot, arch.path)
+        _sync_dir(os.path.dirname(arch.path))
+        # The compact itself is the base of the new generation.
+        _write_state(arch, new_version, new_version, new_version + 1,
+                     new_generation)
+        # The parent's history file is retained so ancestor packs keep
+        # resolving their edited rows across any number of later compacts.
+        with contextlib.suppress(OSError):
+            os.unlink(arch.compact_journal)
+            _sync_dir(arch.journal_dir)
+        if on_stage is not None:
+            on_stage('committed')
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    return new_version
 
 
 def checkpoint(path):
@@ -1096,8 +1967,8 @@ def checkpoint(path):
     reads the latest result directly.
     """
     arch = _ArchiveState(path)
-    count, record_size, base_version, head_version, next_version = \
-        _writer_open(arch)
+    count, record_size, base_version, head_version, next_version, \
+        generation = _writer_open(arch)
     _reclaim_views(arch)
     if _live_view_count(arch):
         raise DbfError('cannot checkpoint while views are open')
@@ -1107,7 +1978,8 @@ def checkpoint(path):
             os.unlink(arch.checkpoint_tmp)
         return head_version
 
-    tmp = _materialize(arch, base_version, head_version, record_size, count)
+    tmp = _materialize(arch, generation, base_version, head_version,
+                       record_size, count)
     try:
         # Stage the fsynced snapshot inside the archive, then publish it in
         # a two-phase window that a crash can always reconcile on reopen.
@@ -1116,11 +1988,12 @@ def checkpoint(path):
         _sync_dir(arch.dir)
         os.replace(staged, arch.path)
         _sync_dir(os.path.dirname(arch.path))
-        _write_state(arch, head_version, head_version, next_version)
-        for version in _list_deltas(arch):
-            if version <= head_version:
+        _write_state(arch, head_version, head_version, next_version,
+                     generation)
+        for gen, version in _list_deltas(arch):
+            if gen == generation and version <= head_version:
                 with contextlib.suppress(OSError):
-                    os.unlink(_delta_path(arch, version))
+                    os.unlink(_delta_path(arch, gen, version))
         _sync_dir(arch.delta_dir)
         if os.path.exists(staged):
             with contextlib.suppress(OSError):
