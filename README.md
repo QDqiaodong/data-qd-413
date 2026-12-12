@@ -40,3 +40,27 @@ Writes an independent, `Table`-readable DBF to the local path `target` from the 
 * Both sources are fully consumed and their trailers validated before the new copy is published via a same-directory temp file plus atomic `os.replace`. Any `DbfError` (or other failure) leaves an existing target's bytes untouched and leaves no target when none existed; temporary files are always removed.
 
 The mirror is streamed once into a small compact key index while witness bytes spill to a temporary file, so the 16,000-row / ~780-byte-per-row case stays within the tight `tracemalloc` budget.
+
+## Resumable batch corrections: `dbf.edit(path, edits, *, on_stage=None)`
+
+Applies one all-or-nothing batch to a healthy DBF on disk and returns the new committed version number. Each edit is a five-tuple `(row_no, old_value, old_deleted, new_value, new_deleted)`:
+
+* `row_no` is the one-based physical row number, including deleted rows; a batch holds 1–64 distinct rows.
+* values are finite `Decimal`s or `None` (a blank numeric), compared by numeric value; deletion states are booleans.
+* `old_value`/`old_deleted` are preconditions against the latest committed version. A new value must encode losslessly at the field's width and scale.
+* duplicate or missing row numbers, non-finite or unencodable values, any precondition mismatch, or an invalid table raise `DbfError` and the whole batch is rejected before anything is persisted.
+
+The table bytes at `path` are never rewritten by `edit`. Each committed batch is a tiny delta (the changed raw records only) in a `<path>.dbview` sidecar directory; the physical layout, row order, trailer and every untouched byte are preserved. Writes are serialised by the caller; readers run in other processes on the same machine.
+
+When `on_stage` is given it is called exactly twice: `on_stage("pending")` after the batch is durably staged but before commit, and `on_stage("committed")` after the commit is durable but before `edit` returns. If the archiving process exits in either callback, reopening reconciles the state automatically:
+
+* exit at `pending`: the staged batch is rolled back, new views read the previous complete version, and the original batch can be retried;
+* exit at `committed`: the commit survives, new views read the new version, and retrying the original batch raises `DbfError` once it changed a value or flag.
+
+## Pinned inspection views: `with dbf.open_view(path) as view`
+
+On entry the view pins the latest committed version; `view.rows()` yields the same `(index, deleted, values)` tuples as `Table.rows()`, reconstructing that version by streaming the base table and overlaying its deltas. Iteration may stop at any record and resume later and still reads the pinned version, while views opened later (also from other processes) see later commits. A view only opens files for the duration of one `rows()` call, so a paused iterator holds no table file open and another process can complete a full read while the archivist is parked in a callback. Each open view leaves a small registry file that is reclaimed when its process disappears; `checkpoint` is refused while any view is open.
+
+## Archiving: `dbf.checkpoint(path)`
+
+After every view is closed, `checkpoint` materialises the latest committed version onto `path` as a plain DBF (same header, record size and trailer), removes the now-incorporated deltas, and returns the archived version. The original `Table` then reads the latest result directly, and further `edit`/`open_view`/`checkpoint` cycles keep working with monotonically increasing version numbers. A crash inside the two-phase publish window leaves a complete snapshot that the next `edit`, `open_view` or `checkpoint` call finishes reconciling. Because only delta batches are retained between checkpoints, the sidecar directory stays small regardless of table size, and view iteration streams one record at a time.
